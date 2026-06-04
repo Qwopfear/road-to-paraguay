@@ -2,17 +2,33 @@
 
 Production-grade funding rate arbitrage monitor. Continuously polls [Loris Tools](https://loristools.com) for cross-exchange funding rate opportunities and delivers configurable alerts to Telegram.
 
+On a separate, slower cadence it also sends a **reliability-scored top-10 digest** — the best funding spreads ranked by APY but discounted by how stably each spread has held up over the last ~7 days of historical funding data, so momentary spikes don't dominate.
+
 ---
 
 ## Architecture
 
+`FundingScheduler` drives **two independent APScheduler jobs** on their own cadences:
+the fast `funding_scan` cycle (alerts) and the slower `reliable_digest` cycle (top-10 digest).
+
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
 │                          FundingScheduler                            │
-│  (APScheduler, asyncio, configurable interval)                       │
-└─────────────────────┬────────────────────────────────────────────────┘
-                      │  every N seconds
-                      ▼
+│  (APScheduler, asyncio — two jobs, separate intervals)               │
+└──────────┬──────────────────────────────────────┬────────────────────┘
+           │ funding_scan                          │ reliable_digest
+           │ every CHECK_INTERVAL_SECONDS          │ every DIGEST_INTERVAL_SECONDS
+           ▼                                       ▼
+   (scan → alert pipeline, below)        SendReliableDigestUseCase
+                                          1. read latest scan snapshot
+                                          2. load 7d history per opp
+                                             (SqliteHistoricalFundingRepository)
+                                          3. ReliabilityScorer.score()
+                                          4. filter ≥ MIN_RELIABILITY,
+                                             sort by reliability-adjusted APY,
+                                             take top 10 → Notifier
+
+── funding_scan ────────────────────────────────────────────────────────
 ┌──────────────────────────────────────────────────────────────────────┐
 │                      ScanFundingUseCase                              │
 │                                                                      │
@@ -49,9 +65,9 @@ Production-grade funding rate arbitrage monitor. Continuously polls [Loris Tools
 
 | Layer | Package | Responsibility |
 |---|---|---|
-| Domain | `app.domain` | Entities, value objects, repository contracts, domain services |
-| Application | `app.application` | Use cases, alert strategies, alert engine, provider/notifier interfaces |
-| Infrastructure | `app.infrastructure` | Loris API client, Telegram notifier, in-memory repository, settings |
+| Domain | `app.domain` | Entities (incl. `ScoredOpportunity`), value objects (`ReliabilityScore`), repository contracts, domain services (`ReliabilityScorer`) |
+| Application | `app.application` | Use cases (incl. `SendReliableDigestUseCase`), alert strategies, alert engine, provider/notifier interfaces |
+| Infrastructure | `app.infrastructure` | Loris API client, Telegram notifier, in-memory + SQLite historical repositories, settings |
 | Scheduler | `app.scheduler` | APScheduler-backed periodic driver |
 | Monitoring | `app.monitoring` | FastAPI health / readiness / metrics endpoints |
 
@@ -101,21 +117,29 @@ docker compose logs -f app
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | **required** | Bot token from [@BotFather](https://t.me/BotFather) |
 | `TELEGRAM_CHAT_ID` | **required** | Target chat or group ID |
-| `LORIS_API_BASE_URL` | `https://api.loristools.com` | Loris Tools API base URL |
+| `LORIS_API_BASE_URL` | `https://api.loris.tools` | Loris Tools API base URL |
 | `LORIS_API_KEY` | `` | API key (if required) |
 | `LORIS_API_TIMEOUT_SECONDS` | `10` | Per-request timeout |
 | `LORIS_API_MAX_RETRIES` | `3` | Max retries with exponential backoff |
-| `CHECK_INTERVAL_SECONDS` | `60` | Polling interval |
+| `CHECK_INTERVAL_SECONDS` | `60` | Scan polling interval |
+| `DIGEST_INTERVAL_SECONDS` | `3600` | Reliability digest cadence (independent of the scan loop) |
 | `MIN_SPREAD_BPS` | `20` | Minimum spread to alert on (basis points) |
 | `MIN_APY` | `100` | Minimum APY to alert on (%) |
 | `TOP_N_OPPORTUNITIES` | `10` | Alert when symbol enters top-N by APY |
 | `PERSISTENT_OPPORTUNITY_MIN_CHECKS` | `3` | Alert after N consecutive appearances |
+| `MAX_ALERTS_PER_CYCLE` | `10` | Cap on alerts sent per scan (top-ranked by severity, then APY) |
 | `WATCH_EXCHANGES` | `` | Comma-separated exchange filter (empty = all) |
 | `WATCH_SYMBOLS` | `` | Comma-separated symbol filter (empty = all) |
 | `MAX_OI_RANK` | `0` | OI rank filter (0 = disabled) |
+| `RELIABILITY_WINDOW_HOURS` | `168` | Historical window scored for reliability (~7 days) |
+| `MIN_RELIABILITY` | `0.5` | Min reliability score (0–1) to include an opp in the digest |
+| `RELIABILITY_WEIGHT_POSITIVE_FRACTION` | `0.6` | Score weight: spread stayed in profitable direction |
+| `RELIABILITY_WEIGHT_VOLATILITY` | `0.2` | Score weight: spread stability (lower volatility is better) |
+| `RELIABILITY_WEIGHT_COMPLETENESS` | `0.2` | Score weight: data points present vs. expected |
+| `HISTORICAL_DB_PATH` | `data/historical_funding.db` | SQLite DB of backfilled funding history |
 | `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
 | `LOG_FORMAT` | `json` | `json` (production) or `console` (development) |
-| `HEALTH_PORT` | `8080` | Port for health/readiness endpoints |
+| `HEALTH_PORT` | `8082` | Port for health/readiness endpoints (8080/8081 reserved on the deploy host) |
 | `APP_ENV` | `production` | `production` / `development` / `test` |
 | `DRY_RUN` | `false` | Log alerts instead of sending to Telegram |
 
@@ -141,7 +165,7 @@ poetry run pytest --cov-report=html
 open htmlcov/index.html
 ```
 
-Target: **>90% coverage** (enforced in CI).
+Target: **>90% coverage** (enforced in CI). Currently **163 tests, 93.7% coverage**.
 
 ---
 
@@ -162,6 +186,53 @@ Detected: `2026-06-02 12:01 UTC`
 
 _threshold_bps: 20.0_
 ```
+
+---
+
+## Reliability-Scored Digest
+
+A second, slower job ranks the **top 10 funding spreads by reliability-adjusted APY**
+(`APY × reliability_score`), so spreads that held up over the historical window outrank
+one-off spikes. Each opportunity is scored from a 7-day funding history on a blend of:
+
+- **positive_fraction** — share of timestamps the spread stayed in its profitable direction (persistence)
+- **volatility** — normalized std-dev of the spread (lower = more stable)
+- **data_completeness** — points present vs. expected over the window
+
+Opportunities below `MIN_RELIABILITY` are dropped before the top-10 cut.
+
+### Historical backfill
+
+The digest reads `data/historical_funding.db`, populated by a one-time backfill of hourly
+funding rates for every symbol across all exchanges:
+
+```bash
+# Resumable — already-fetched symbols are skipped; re-run to fill gaps.
+# Use low concurrency to avoid HTTP 429 rate limiting.
+poetry run python scripts/fetch_historical.py --concurrency 1
+
+# Verify coverage
+python3 -c "import sqlite3;c=sqlite3.connect('data/historical_funding.db');\
+print(c.execute('SELECT status,COUNT(*) FROM fetch_log GROUP BY status').fetchall());\
+print(c.execute('SELECT COUNT(*),COUNT(DISTINCT symbol) FROM funding_history').fetchall())"
+```
+
+> **Note — window staleness:** the DB is a point-in-time snapshot. The scored window slides
+> forward in real time, so after ~7 days the backfilled data falls out of range and scores
+> decay toward zero. Re-run the backfill (e.g. on a nightly schedule) to keep it fresh.
+
+### Example digest message
+
+```
+📊 Reliable Funding Digest — 2026-06-03 22:06 UTC
+Top 10 by reliability-adjusted APY
+
+# 1  LAB      bybit → phemex      APY  894.5%  rel 0.64  168pts 100%
+# 2  WAL      bluefin → cryptocom APY   85.1%  rel 0.71  168pts 100%
+...
+```
+
+`168pts 100%` = sample size / data completeness over the window.
 
 ---
 
@@ -271,5 +342,6 @@ JSON logs are emitted to stdout in production:
 - **Discord / Slack / Email notifiers** — implement `Notifier` interface
 - **Alert deduplication** — suppress repeated alerts within a cooldown window
 - **Symbol filter** — `WATCH_SYMBOLS` env var integration in strategies
+- **Live history refresh** — keep the reliability window fresh via a scheduled re-fetch or by streaming live scan points into `funding_history` (currently a one-time backfill that goes stale after ~7 days)
 - **Back-testing** — replay historical funding data against strategy configurations
 - **Multiple Loris accounts / API keys** — fan-out provider pattern

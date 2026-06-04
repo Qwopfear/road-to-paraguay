@@ -4,6 +4,7 @@ from datetime import datetime
 
 from app.domain.entities.alert import Alert, AlertSeverity, AlertType
 from app.domain.entities.funding_opportunity import FundingOpportunity
+from app.domain.entities.scored_opportunity import ScoredOpportunity
 
 _SEVERITY_EMOJI = {
     AlertSeverity.INFO: "ℹ️",
@@ -21,6 +22,15 @@ _TYPE_EMOJI = {
     AlertType.EXCHANGE_SPECIFIC: "🔍",
     AlertType.OI_RANK_FILTER: "💰",
 }
+
+# Characters Telegram MarkdownV2 reserves; any literal use in dynamic text must
+# be backslash-escaped or the API rejects the whole message.
+_MDV2_SPECIAL = set(r"_*[]()~`>#+-=|{}.!")
+
+
+def _escape_mdv2(text: str) -> str:
+    """Escape MarkdownV2 reserved characters in free-form dynamic text."""
+    return "".join(f"\\{ch}" if ch in _MDV2_SPECIAL else ch for ch in str(text))
 
 
 def format_telegram_message(alert: Alert) -> str:
@@ -40,12 +50,14 @@ def format_telegram_message(alert: Alert) -> str:
         f"*Buy \\(Long\\):*  `{alert.long_exchange.capitalize()}`",
         f"*Sell \\(Short\\):* `{alert.short_exchange.capitalize()}`",
         "",
-        f"*Trigger:* {alert.message}",
+        f"*Trigger:* {_escape_mdv2(alert.message)}",
         f"*Detected:* `{alert.triggered_at.strftime('%Y-%m-%d %H:%M UTC')}`",
     ]
 
     if alert.metadata:
-        extra = "  ".join(f"{k}: {v}" for k, v in alert.metadata.items())
+        extra = "  ".join(
+            f"{_escape_mdv2(k)}: {_escape_mdv2(v)}" for k, v in alert.metadata.items()
+        )
         lines.extend(["", f"_{extra}_"])
 
     return "\n".join(lines)
@@ -73,6 +85,32 @@ def format_funding_digest(opportunities: list[FundingOpportunity]) -> str:
             f"#{i:>2}  {opp.symbol:<8} "
             f"{opp.long_exchange} → {opp.short_exchange:<10} "
             f"{opp.spread_bps:>7.1f} bps   APY {opp.apy:>7.1f}%"
+        )
+
+    return "\n".join(lines)
+
+
+def format_reliable_digest(scored: list[ScoredOpportunity]) -> str:
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
+    if not scored:
+        return f"📊 Reliable Funding Digest — {now}\nNo qualifying opportunities."
+
+    top = scored[:10]
+    lines = [
+        f"📊 Reliable Funding Digest — {now}",
+        f"Top {len(top)} by reliability-adjusted APY\n",
+    ]
+
+    for i, s in enumerate(top, 1):
+        opp = s.opportunity
+        rel = s.reliability
+        completeness_pct = int(float(rel.data_completeness) * 100)
+        lines.append(
+            f"#{i:>2}  {opp.symbol:<8} "
+            f"{opp.long_exchange} → {opp.short_exchange:<10} "
+            f"APY {float(opp.apy):>7.1f}%  "
+            f"rel {float(rel.score):.2f}  "
+            f"{rel.sample_size}pts {completeness_pct}%"
         )
 
     return "\n".join(lines)

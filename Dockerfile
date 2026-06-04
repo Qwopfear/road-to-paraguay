@@ -34,9 +34,9 @@ COPY src/ ./src/
 USER app
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8080/health')" \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8082/health')" \
     || exit 1
 
-EXPOSE 8080
+EXPOSE 8082
 
 CMD ["python", "-m", "app.main"]

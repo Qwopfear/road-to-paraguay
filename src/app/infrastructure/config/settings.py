@@ -34,7 +34,7 @@ class Settings(BaseSettings):
 
     # ─── Loris Tools API ───────────────────────────────────────────────────────
     loris_api_base_url: str = Field(
-        default="https://api.loristools.com",
+        default="https://api.loris.tools",
         description="Base URL for the Loris Tools API",
     )
     loris_api_key: str = Field(default="", description="API key (if required)")
@@ -43,12 +43,26 @@ class Settings(BaseSettings):
 
     # ─── Scheduler ─────────────────────────────────────────────────────────────
     check_interval_seconds: int = Field(default=60, ge=10)
+    digest_interval_seconds: int = Field(default=3600, ge=60)
 
     # ─── Alert thresholds ──────────────────────────────────────────────────────
     min_spread_bps: Decimal = Field(default=Decimal("20"))
     min_apy: Decimal = Field(default=Decimal("100"))
     top_n_opportunities: int = Field(default=10, ge=1)
     persistent_opportunity_min_checks: int = Field(default=3, ge=2)
+    max_alerts_per_cycle: int = Field(
+        default=10,
+        ge=1,
+        description="Cap on alerts sent to notifiers per scan; top-ranked by severity then APY",
+    )
+
+    # ─── Reliability digest ────────────────────────────────────────────────────
+    reliability_window_hours: int = Field(default=168, ge=1)
+    min_reliability: Decimal = Field(default=Decimal("0.5"))
+    reliability_weight_positive_fraction: Decimal = Field(default=Decimal("0.6"))
+    reliability_weight_volatility: Decimal = Field(default=Decimal("0.2"))
+    reliability_weight_completeness: Decimal = Field(default=Decimal("0.2"))
+    historical_db_path: str = Field(default="data/historical_funding.db")
 
     # ─── Filtering ─────────────────────────────────────────────────────────────
     watch_exchanges: list[str] = Field(default_factory=list)
@@ -58,7 +72,7 @@ class Settings(BaseSettings):
     # ─── Observability ─────────────────────────────────────────────────────────
     log_level: str = Field(default="INFO")
     log_format: LogFormat = Field(default=LogFormat.JSON)
-    health_port: int = Field(default=8080, ge=1024, le=65535)
+    health_port: int = Field(default=8082, ge=1024, le=65535)
 
     # ─── Application ───────────────────────────────────────────────────────────
     app_env: AppEnvironment = Field(default=AppEnvironment.PRODUCTION)

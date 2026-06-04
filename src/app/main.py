@@ -10,7 +10,7 @@ import structlog
 from app.application.services.alert_engine import AlertEngine
 from app.application.use_cases.notify_alerts import NotifyAlertsUseCase
 from app.application.use_cases.scan_funding import ScanFundingUseCase
-from app.application.use_cases.send_digest import SendFundingDigestUseCase
+from app.application.use_cases.send_reliable_digest import SendReliableDigestUseCase
 from app.application.use_cases.strategies import (
     APYThresholdStrategy,
     ExchangeSpecificStrategy,
@@ -22,12 +22,16 @@ from app.application.use_cases.strategies import (
     TopNOpportunityStrategy,
 )
 from app.domain.services.opportunity_service import OpportunityService
+from app.domain.services.reliability_service import ReliabilityScorer
 from app.infrastructure.clients.loris_api import LorisAPIClient
 from app.infrastructure.config.logging import configure_logging
 from app.infrastructure.config.settings import Settings
 from app.infrastructure.notifications.formatters import format_startup_message
 from app.infrastructure.notifications.telegram import TelegramNotifier
 from app.infrastructure.repositories.in_memory_repository import InMemoryOpportunityRepository
+from app.infrastructure.repositories.sqlite_historical_repository import (
+    SqliteHistoricalFundingRepository,
+)
 from app.monitoring.health import create_health_app, run_health_server
 from app.scheduler.funding_scheduler import FundingScheduler
 
@@ -68,11 +72,13 @@ async def run_app(settings: Settings) -> None:
         "application_starting",
         env=settings.app_env.value,
         interval=settings.check_interval_seconds,
+        digest_interval=settings.digest_interval_seconds,
         dry_run=settings.dry_run,
     )
 
     # ─── Infrastructure ──────────────────────────────────────────────────────
     repository = InMemoryOpportunityRepository()
+    historical_repository = SqliteHistoricalFundingRepository(settings.historical_db_path)
     provider = LorisAPIClient(
         base_url=settings.loris_api_base_url,
         api_key=settings.loris_api_key,
@@ -87,6 +93,12 @@ async def run_app(settings: Settings) -> None:
 
     # ─── Domain ──────────────────────────────────────────────────────────────
     opportunity_service = OpportunityService(repository)
+    scorer = ReliabilityScorer(
+        window_hours=settings.reliability_window_hours,
+        weight_positive_fraction=settings.reliability_weight_positive_fraction,
+        weight_volatility=settings.reliability_weight_volatility,
+        weight_completeness=settings.reliability_weight_completeness,
+    )
 
     # ─── Application ─────────────────────────────────────────────────────────
     strategies = build_strategies(settings)
@@ -98,15 +110,27 @@ async def run_app(settings: Settings) -> None:
         opportunity_service=opportunity_service,
         alert_engine=alert_engine,
     )
-    notify_use_case = NotifyAlertsUseCase(notifiers=[notifier])
-    digest_use_case = SendFundingDigestUseCase(repository=repository, notifier=notifier)
+    notify_use_case = NotifyAlertsUseCase(
+        notifiers=[notifier],
+        max_alerts=settings.max_alerts_per_cycle,
+    )
+    reliable_digest_use_case = SendReliableDigestUseCase(
+        opportunity_repository=repository,
+        historical_repository=historical_repository,
+        scorer=scorer,
+        notifier=notifier,
+        top_n=settings.top_n_opportunities,
+        min_reliability=settings.min_reliability,
+        window_hours=settings.reliability_window_hours,
+    )
 
     # ─── Scheduler ───────────────────────────────────────────────────────────
     scheduler = FundingScheduler(
         scan_use_case=scan_use_case,
         notify_use_case=notify_use_case,
-        digest_use_case=digest_use_case,
+        reliable_digest_use_case=reliable_digest_use_case,
         interval_seconds=settings.check_interval_seconds,
+        digest_interval_seconds=settings.digest_interval_seconds,
     )
 
     # ─── Health server ────────────────────────────────────────────────────────
