@@ -151,3 +151,45 @@ class TestGetSeries:
         since = datetime(2026, 5, 26, 0, 0, 0, tzinfo=_UTC)
         result = await repo.get_series("BTC", ["binance"], since)
         assert result == {}
+
+
+class TestSaveSnapshot:
+    async def test_saves_rows_and_roundtrips(self, tmp_path: Path) -> None:
+        p = tmp_path / "live.db"
+        repo = SqliteHistoricalFundingRepository(p)
+        ts = datetime(2026, 6, 5, 12, 0, 0, tzinfo=_UTC)
+
+        await repo.save_snapshot([
+            ("BTC", "hyperliquid", ts, Decimal("0.0001")),
+            ("BTC", "binance",     ts, Decimal("0.0003")),
+        ])
+
+        result = await repo.get_series("BTC", ["hyperliquid", "binance"], datetime(2026, 6, 1, tzinfo=_UTC))
+        assert set(result.keys()) == {"hyperliquid", "binance"}
+        assert len(result["hyperliquid"]) == 1
+        assert result["hyperliquid"][0][1] == Decimal("0.0001")
+
+    async def test_creates_db_if_not_exists(self, tmp_path: Path) -> None:
+        p = tmp_path / "subdir" / "new.db"
+        repo = SqliteHistoricalFundingRepository(p)
+        ts = datetime(2026, 6, 5, 12, 0, 0, tzinfo=_UTC)
+        await repo.save_snapshot([("ETH", "bybit", ts, Decimal("0.0002"))])
+        assert p.exists()
+
+    async def test_duplicate_rows_ignored(self, tmp_path: Path) -> None:
+        p = tmp_path / "dup.db"
+        repo = SqliteHistoricalFundingRepository(p)
+        ts = datetime(2026, 6, 5, 12, 0, 0, tzinfo=_UTC)
+        row = ("BTC", "binance", ts, Decimal("0.0003"))
+
+        await repo.save_snapshot([row])
+        await repo.save_snapshot([row])  # second write, same key
+
+        result = await repo.get_series("BTC", ["binance"], datetime(2026, 6, 1, tzinfo=_UTC))
+        assert len(result["binance"]) == 1
+
+    async def test_empty_list_is_noop(self, tmp_path: Path) -> None:
+        p = tmp_path / "noop.db"
+        repo = SqliteHistoricalFundingRepository(p)
+        await repo.save_snapshot([])
+        assert not p.exists()

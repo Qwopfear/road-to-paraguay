@@ -1,0 +1,160 @@
+ Plan: Reliability-Scored Top-10 Funding Digest
+
+ Context
+
+ Why: We want a periodic, structured Telegram message listing the 10 best funding
+ opportunities — where "best funding" is the largest funding-rate difference for the same
+ symbol across two exchanges (long the cheapest, short the most expensive). Crucially, the
+ ranking must not be driven by a momentary spike: each opportunity's reliability is scored
+ against historical funding data (last ~7 days, hourly), so we surface spreads that have held
+ up over time, not one-off blips. The message is sent on its own slower cadence (a "digest
+ interval"), separate from the fast scan loop.
+
+ What already exists (reuse, don't rebuild):
+ - The spread calculation — LorisAPIClient._parse_opportunities (infrastructure/clients/loris_api.py:112)
+ already finds, per symbol, the min-rate exchange (long) and max-rate exchange (short) and
+ computes spread/apy. This is exactly "biggest difference between funding rates."
+ - SendFundingDigestUseCase (application/use_cases/send_digest.py) + format_funding_digest
+ (infrastructure/notifications/formatters.py:63) — a working digest path, but it sends all
+ tracked opps on every scan cycle and has no reliability notion.
+ - OpportunityService.get_top_by_apy (domain/services/opportunity_service.py:59) — top-N by APY.
+ - Historical data + fetcher: scripts/fetch_historical.py writes data/historical_funding.db
+ table funding_history(symbol, exchange, ts, rate, fetched_at), hourly points per
+ (symbol, exchange).
+
+ Current historical-data state (verified): 396 symbols OK, 1,236 errored (rate-limited
+ at concurrency 3), 346,837 rows, 41 exchanges, window 2026-05-26 → 2026-06-02 22:00Z. The
+ backfill is resumable and must be completed before reliability scoring is meaningful for all
+ symbols.
+
+ Decisions (from user)
+
+ - Data window: complete the historical backfill first; score reliability from current +
+ historical data; select top 10 from those calculations.
+ - Cadence: a separate digest interval, independent of the 60s scan loop.
+ - Rank metric: APY (note: spread_bps and apy share the same ordering here).
+
+ ---
+ Step 1 — Complete the historical backfill  [DONE — 1,236 symbols fetched, 1,070,805 rows, 1 error (ICNT)]
+
+ scripts/fetch_historical.py is resumable (errored symbols are not marked ok/empty, so
+ they retry). Re-run at lower concurrency to avoid the 429s that caused 1,236 errors:
+
+ python scripts/fetch_historical.py --concurrency 3
+
+ No code change required — just run to completion. Verify with a row/symbol count afterward
+ (see Verification). Note scripts/fetch_historical.py uses https://api.loris.tools.
+
+ Step 2 — Historical funding repository (port + SQLite adapter)  [DONE]
+
+ - Port: domain/repositories/historical_repository.py →
+ HistoricalFundingRepository(ABC) with:
+   - async get_series(symbol, exchanges: list[str], since: datetime) -> dict[str, list[tuple[datetime, Decimal]]]
+   - (optional) async append(symbol, exchange, ts, rate) for keeping the window fresh from live scans.
+ - Adapter: infrastructure/repositories/sqlite_historical_repository.py reading
+ funding_history. Use a thread executor (asyncio.to_thread) around sqlite3 to avoid
+ blocking the event loop; open read-only. Path comes from settings.
+
+ Step 3 — Reliability scoring (domain)  [DONE]
+
+ - Value object: domain/value_objects/reliability.py → ReliabilityScore (frozen Pydantic):
+ score: Decimal (0–1), positive_fraction, mean_spread, volatility,
+ data_completeness, sample_size.
+ - Domain service: domain/services/reliability_service.py → ReliabilityScorer. Pure,
+ fully unit-testable. Given a FundingOpportunity and the historical series for its
+ long_exchange + short_exchange, reconstruct the per-timestamp spread
+ short_rate - long_rate over the window and compute:
+   - positive_fraction = share of timestamps where the spread stayed in the same (profitable) direction → persistence
+   - volatility = normalized std-dev of the spread → stability (lower is better)
+   - data_completeness = points present / expected points in window
+   - score = weighted blend, default 0.6*positive_fraction + 0.2*(1 - norm_volatility) + 0.2*data_completeness (weights in settings).
+   - reliability_adjusted_apy = apy * score — used to pick & order the top 10. This honors "rank by APY" while letting reliability demote spiky outliers. Opportunities below
+ min_reliability are excluded.
+
+ Step 4 — Use case: reliable top-10 digest  [DONE]
+
+ application/use_cases/send_reliable_digest.py → SendReliableDigestUseCase:
+ 1. Read current opportunities from the in-memory OpportunityRepository (the latest scan snapshot).
+ 2. For each, load historical series via HistoricalFundingRepository, score with ReliabilityScorer.
+ 3. Filter by min_reliability, sort by reliability_adjusted_apy, take top 10.
+ 4. Format and send via the existing Notifier.send_text.
+
+ This composes existing ports only — no change to scan/alert flow.
+
+ Step 5 — Formatter  [DONE]
+
+ Add format_reliable_digest(scored: list[ScoredOpportunity]) -> str to
+ infrastructure/notifications/formatters.py, mirroring format_funding_digest style. Each
+ line: rank, symbol, long → short, APY, and a reliability indicator (e.g. rel 0.87,
+ sample size / completeness). Keep within the 4096-char Telegram limit (cap at 10 rows) —
+ matching the existing test_message_within_telegram_limit expectation.
+
+ Step 6 — Scheduler: separate digest job  [DONE]
+
+ In scheduler/funding_scheduler.py:
+ - Remove the per-cycle await self._digest.execute() from _run_cycle (currently line ~74).
+ - Add a second APScheduler job with its own IntervalTrigger(seconds=digest_interval_seconds)
+ that runs the new SendReliableDigestUseCase (own max_instances=1, coalesce=True).
+ - Keep the existing digest_use_case param or swap it for the new use case (wired in main.py).
+
+ Step 7 — Settings & wiring  [DONE]
+
+ In infrastructure/config/settings.py add:
+ - digest_interval_seconds: int = Field(default=3600, ge=60)
+ - reliability_window_hours: int = Field(default=168, ge=1)
+ - min_reliability: Decimal = Field(default=Decimal("0.5"))
+ - reliability weight fields (positive/volatility/completeness)
+ - historical_db_path: str = Field(default="data/historical_funding.db")
+ - Fix loris_api_base_url default https://api.loristools.com → https://api.loris.tools
+ (matches .env.example and the fetch script).
+
+ Wire the SQLite repo, ReliabilityScorer, and SendReliableDigestUseCase in main.py's
+ run_app, and pass the digest interval to FundingScheduler. Add the new keys to .env.example.
+
+ Step 8 — Tests (target: keep >90% coverage)  [DONE — 163 tests, 93.72% coverage]
+
+ - tests/unit/test_reliability_service.py — scoring math: all-positive series → high score;
+ flapping-sign series → low; sparse data → low completeness; empty history → safe default.
+ - tests/unit/test_notification_formatting.py — extend for format_reliable_digest
+ (contains symbol/APY/reliability, ≤4096 chars, ≤10 rows).
+ - tests/unit/ for SendReliableDigestUseCase with fake historical repo + fake notifier
+ (filtering, ordering, top-10 cap).
+ - Integration: a small SQLite fixture DB exercising SqliteHistoricalFundingRepository.get_series.
+ - Domain/value-object purity keeps these off the coverage-excluded entry points.
+
+ ---
+ Verification
+
+ 1. Backfill: after Step 1, confirm coverage:
+ python3 -c "import sqlite3;c=sqlite3.connect('data/historical_funding.db');\
+ print(c.execute('SELECT status,COUNT(*) FROM fetch_log GROUP BY status').fetchall());\
+ print(c.execute('SELECT COUNT(*),COUNT(DISTINCT symbol) FROM funding_history').fetchall())"
+ 1. Expect ~all symbols ok/empty, errors → ~0.
+ 2. Unit/integration tests: poetry run pytest -q green, coverage >90%.
+ 3. End-to-end dry run: set DRY_RUN=true, short DIGEST_INTERVAL_SECONDS (e.g. 60), run
+ poetry run python -m app.main; confirm a structured top-10 reliability digest is logged
+ (dry-run notifier) and the scan loop still runs independently at CHECK_INTERVAL_SECONDS.
+ 4. Live check (optional): with real Telegram creds and DRY_RUN=false, confirm one
+ well-formatted message arrives per digest interval.
+
+ Out of scope / follow-ups
+
+ - Continuously refreshing the historical window at runtime (via append() from live scans, or
+ a periodic re-fetch job) — the first version reads the backfilled DB; note staleness if the
+ process runs for many days.
+ python3 -c "import sqlite3;c=sqlite3.connect('data/historical_funding.db');\
+ print(c.execute('SELECT status,COUNT(*) FROM fetch_log GROUP BY status').fetchall());\
+ print(c.execute('SELECT COUNT(*),COUNT(DISTINCT symbol) FROM funding_history').fetchall())"
+ 1. Expect ~all symbols ok/empty, errors → ~0.
+ 2. Unit/integration tests: poetry run pytest -q green, coverage >90%.
+ 3. End-to-end dry run: set DRY_RUN=true, short DIGEST_INTERVAL_SECONDS (e.g. 60), run
+ poetry run python -m app.main; confirm a structured top-10 reliability digest is logged
+ (dry-run notifier) and the scan loop still runs independently at CHECK_INTERVAL_SECONDS.
+ 4. Live check (optional): with real Telegram creds and DRY_RUN=false, confirm one
+ well-formatted message arrives per digest interval.
+
+ Out of scope / follow-ups
+
+ - Continuously refreshing the historical window at runtime (via append() from live scans, or
+ a periodic re-fetch job) — the first version reads the backfilled DB; note staleness if the
+ process runs for many days.

@@ -32,12 +32,14 @@ class FundingScheduler:
         reliable_digest_use_case: SendReliableDigestUseCase,
         interval_seconds: int,
         digest_interval_seconds: int,
+        enable_scan_alerts: bool = True,
     ) -> None:
         self._scan = scan_use_case
         self._notify = notify_use_case
         self._digest = reliable_digest_use_case
         self._interval = interval_seconds
         self._digest_interval = digest_interval_seconds
+        self._enable_scan_alerts = enable_scan_alerts
         self._scheduler = AsyncIOScheduler(timezone="UTC")
         self._running = False
 
@@ -87,7 +89,7 @@ class FundingScheduler:
 
         try:
             alerts = await self._scan.execute()
-            if send_alerts and alerts:
+            if send_alerts and self._enable_scan_alerts and alerts:
                 await self._notify.execute(alerts)
             duration_ms = int((time.monotonic() - start) * 1000)
             log.info(

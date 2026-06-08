@@ -49,6 +49,9 @@ class TelegramNotifier(Notifier):
     async def send_text(self, text: str) -> None:
         await self._dispatch(text, parse_mode=None)
 
+    async def send_html(self, html: str) -> None:
+        await self._dispatch(html, parse_mode=ParseMode.HTML)
+
     async def health_check(self) -> bool:
         try:
             bot_info = await self._bot.get_me()

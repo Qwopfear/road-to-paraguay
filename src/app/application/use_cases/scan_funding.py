@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
+from decimal import Decimal
 
 import structlog
 
@@ -9,6 +10,7 @@ from app.application.interfaces.funding_provider import FundingProvider
 from app.application.services.alert_engine import AlertEngine
 from app.domain.entities.alert import Alert
 from app.domain.entities.funding_opportunity import FundingOpportunity
+from app.domain.repositories.historical_repository import HistoricalFundingRepository
 from app.domain.repositories.opportunity_repository import OpportunityRepository
 from app.domain.services.opportunity_service import OpportunityService
 
@@ -19,10 +21,11 @@ class ScanFundingUseCase:
     """Orchestrates a complete funding scan cycle.
 
     1. Fetch current opportunities from the provider
-    2. Upsert into the repository (tracking consecutive counts)
-    3. Run all alert strategies on active opportunities
-    4. Detect and alert on disappeared opportunities
-    5. Return all generated alerts
+    2. Persist raw rates to the historical repository (feeds future reliability scoring)
+    3. Upsert into the opportunity repository (tracking consecutive counts)
+    4. Run all alert strategies on active opportunities
+    5. Detect and alert on disappeared opportunities
+    6. Return all generated alerts
     """
 
     def __init__(
@@ -31,11 +34,13 @@ class ScanFundingUseCase:
         repository: OpportunityRepository,
         opportunity_service: OpportunityService,
         alert_engine: AlertEngine,
+        historical_repository: HistoricalFundingRepository | None = None,
     ) -> None:
         self._provider = provider
         self._repository = repository
         self._service = opportunity_service
         self._engine = alert_engine
+        self._historical = historical_repository
 
     async def execute(self) -> list[Alert]:
         now = datetime.utcnow()
@@ -43,6 +48,14 @@ class ScanFundingUseCase:
 
         dtos = await self._provider.fetch_opportunities()
         log.info("funding_data_fetched", count=len(dtos))
+
+        if self._historical is not None and dtos:
+            now_utc = now.replace(tzinfo=timezone.utc)
+            snapshot: list[tuple[str, str, datetime, Decimal]] = []
+            for dto in dtos:
+                snapshot.append((dto.symbol, dto.long_exchange, now_utc, dto.long_rate))
+                snapshot.append((dto.symbol, dto.short_exchange, now_utc, dto.short_rate))
+            await self._historical.save_snapshot(snapshot)
 
         active_opportunities = [self._dto_to_entity(dto, now) for dto in dtos]
 

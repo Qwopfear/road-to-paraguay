@@ -20,6 +20,19 @@ _TS_FORMATS = (
     "%Y-%m-%dT%H:%M:%S.%f",
 )
 
+_CREATE_TABLE = """
+    CREATE TABLE IF NOT EXISTS funding_history (
+        symbol      TEXT NOT NULL,
+        exchange    TEXT NOT NULL,
+        ts          TEXT NOT NULL,
+        rate        REAL NOT NULL,
+        fetched_at  TEXT NOT NULL,
+        PRIMARY KEY (symbol, exchange, ts)
+    )
+"""
+_CREATE_IDX_SYM  = "CREATE INDEX IF NOT EXISTS idx_sym  ON funding_history(symbol)"
+_CREATE_IDX_EXCH = "CREATE INDEX IF NOT EXISTS idx_exch ON funding_history(exchange)"
+
 
 def _parse_ts(raw: str) -> datetime | None:
     for fmt in _TS_FORMATS:
@@ -31,10 +44,11 @@ def _parse_ts(raw: str) -> datetime | None:
 
 
 class SqliteHistoricalFundingRepository(HistoricalFundingRepository):
-    """Read-only SQLite adapter for the funding_history table.
+    """SQLite adapter for the funding_history table.
 
     Wraps blocking sqlite3 calls in asyncio.to_thread to keep the event loop free.
-    Opens a fresh read-only connection per call (safe and cheap with WAL mode).
+    Reads use a fresh read-only connection; writes open a read-write connection and
+    create the schema automatically so the DB does not need to be pre-seeded.
     """
 
     def __init__(self, db_path: str | Path) -> None:
@@ -103,3 +117,37 @@ class SqliteHistoricalFundingRepository(HistoricalFundingRepository):
             total_points=sum(len(v) for v in result.values()),
         )
         return result
+
+    async def save_snapshot(
+        self,
+        rates: list[tuple[str, str, datetime, Decimal]],
+    ) -> None:
+        if not rates:
+            return
+        await asyncio.to_thread(self._write, rates)
+
+    def _write(self, rates: list[tuple[str, str, datetime, Decimal]]) -> None:
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        except sqlite3.OperationalError as exc:
+            logger.error("snapshot_db_open_failed", error=str(exc))
+            return
+
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(_CREATE_TABLE)
+            conn.execute(_CREATE_IDX_SYM)
+            conn.execute(_CREATE_IDX_EXCH)
+            fetched_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rows = [
+                (symbol, exchange, ts.strftime("%Y-%m-%dT%H:%M:%SZ"), float(rate), fetched_at)
+                for symbol, exchange, ts, rate in rates
+            ]
+            conn.executemany("INSERT OR IGNORE INTO funding_history VALUES (?,?,?,?,?)", rows)
+            conn.commit()
+            logger.debug("snapshot_saved", points=len(rows))
+        except sqlite3.Error as exc:
+            logger.error("snapshot_save_failed", error=str(exc))
+        finally:
+            conn.close()

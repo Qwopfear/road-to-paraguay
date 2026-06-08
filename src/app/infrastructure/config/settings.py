@@ -5,7 +5,7 @@ from enum import Enum
 from typing import Annotated
 
 from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class LogFormat(str, Enum):
@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     # ─── Scheduler ─────────────────────────────────────────────────────────────
     check_interval_seconds: int = Field(default=60, ge=10)
     digest_interval_seconds: int = Field(default=3600, ge=60)
+    enable_scan_alerts: bool = Field(default=True)
 
     # ─── Alert thresholds ──────────────────────────────────────────────────────
     min_spread_bps: Decimal = Field(default=Decimal("20"))
@@ -65,9 +66,13 @@ class Settings(BaseSettings):
     historical_db_path: str = Field(default="data/historical_funding.db")
 
     # ─── Filtering ─────────────────────────────────────────────────────────────
-    watch_exchanges: list[str] = Field(default_factory=list)
-    watch_symbols: list[str] = Field(default_factory=list)
+    # NoDecode: pass the raw CSV string to parse_csv instead of JSON-decoding it.
+    watch_exchanges: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    watch_symbols: Annotated[list[str], NoDecode] = Field(default_factory=list)
     max_oi_rank: int = Field(default=0, ge=0)
+    # Allowlist of exchanges with a verified programmatic interface (API/contract)
+    # for automated execution. Empty = allow all. Both legs must be tradeable.
+    tradeable_exchanges: Annotated[list[str], NoDecode] = Field(default_factory=list)
 
     # ─── Observability ─────────────────────────────────────────────────────────
     log_level: str = Field(default="INFO")
@@ -78,7 +83,7 @@ class Settings(BaseSettings):
     app_env: AppEnvironment = Field(default=AppEnvironment.PRODUCTION)
     dry_run: bool = Field(default=False)
 
-    @field_validator("watch_exchanges", "watch_symbols", mode="before")
+    @field_validator("watch_exchanges", "watch_symbols", "tradeable_exchanges", mode="before")
     @classmethod
     def parse_csv(cls, v: str | list[str]) -> list[str]:
         if isinstance(v, str):

@@ -31,6 +31,7 @@ class SendReliableDigestUseCase:
         top_n: int = 10,
         min_reliability: Decimal = Decimal("0.5"),
         window_hours: int = 168,
+        tradeable_exchanges: frozenset[str] | None = None,
     ) -> None:
         self._opps = opportunity_repository
         self._history = historical_repository
@@ -39,6 +40,17 @@ class SendReliableDigestUseCase:
         self._top_n = top_n
         self._min_reliability = min_reliability
         self._window_hours = window_hours
+        # Allowlist of exchanges with a verified programmatic interface. Empty
+        # means "allow all" (no filtering). Both legs must be tradeable.
+        self._tradeable = frozenset(e.lower() for e in (tradeable_exchanges or ()))
+
+    def _is_tradeable(self, opp) -> bool:
+        if not self._tradeable:
+            return True
+        return (
+            opp.long_exchange.lower() in self._tradeable
+            and opp.short_exchange.lower() in self._tradeable
+        )
 
     async def execute(self) -> None:
         since: datetime = datetime.now(timezone.utc) - timedelta(hours=self._window_hours)
@@ -48,8 +60,10 @@ class SendReliableDigestUseCase:
             logger.debug("reliable_digest_skipped", reason="no_opportunities")
             return
 
+        tradeable = [opp for opp in opportunities if self._is_tradeable(opp)]
+
         scored = []
-        for opp in opportunities:
+        for opp in tradeable:
             series = await self._history.get_series(
                 symbol=opp.symbol,
                 exchanges=[opp.long_exchange, opp.short_exchange],
@@ -61,10 +75,11 @@ class SendReliableDigestUseCase:
         top = sorted(filtered, key=lambda s: s.reliability_adjusted_apy, reverse=True)[: self._top_n]
 
         message = format_reliable_digest(top)
-        await self._notifier.send_text(message)
+        await self._notifier.send_html(message)
         logger.info(
             "reliable_digest_sent",
             top_count=len(top),
             total_scored=len(scored),
             filtered_count=len(filtered),
+            non_tradeable_skipped=len(opportunities) - len(tradeable),
         )

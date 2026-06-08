@@ -28,6 +28,7 @@ from app.infrastructure.config.logging import configure_logging
 from app.infrastructure.config.settings import Settings
 from app.infrastructure.notifications.formatters import format_startup_message
 from app.infrastructure.notifications.telegram import TelegramNotifier
+from app.infrastructure.notifications.telegram_commands import TelegramCommandListener
 from app.infrastructure.repositories.in_memory_repository import InMemoryOpportunityRepository
 from app.infrastructure.repositories.sqlite_historical_repository import (
     SqliteHistoricalFundingRepository,
@@ -109,6 +110,7 @@ async def run_app(settings: Settings) -> None:
         repository=repository,
         opportunity_service=opportunity_service,
         alert_engine=alert_engine,
+        historical_repository=historical_repository,
     )
     notify_use_case = NotifyAlertsUseCase(
         notifiers=[notifier],
@@ -122,6 +124,14 @@ async def run_app(settings: Settings) -> None:
         top_n=settings.top_n_opportunities,
         min_reliability=settings.min_reliability,
         window_hours=settings.reliability_window_hours,
+        tradeable_exchanges=frozenset(settings.tradeable_exchanges),
+    )
+
+    # ─── Command listener ────────────────────────────────────────────────────
+    command_listener = TelegramCommandListener(
+        bot_token=settings.telegram_bot_token,
+        digest_use_case=reliable_digest_use_case,
+        dry_run=settings.dry_run,
     )
 
     # ─── Scheduler ───────────────────────────────────────────────────────────
@@ -131,6 +141,7 @@ async def run_app(settings: Settings) -> None:
         reliable_digest_use_case=reliable_digest_use_case,
         interval_seconds=settings.check_interval_seconds,
         digest_interval_seconds=settings.digest_interval_seconds,
+        enable_scan_alerts=settings.enable_scan_alerts,
     )
 
     # ─── Health server ────────────────────────────────────────────────────────
@@ -146,6 +157,7 @@ async def run_app(settings: Settings) -> None:
     )
 
     scheduler.start()
+    await command_listener.start()
 
     # Run first scan immediately — suppress alerts (warm-up: everything looks "new")
     await scheduler.run_once(send_alerts=False)
@@ -172,6 +184,7 @@ async def run_app(settings: Settings) -> None:
     # ─── Graceful shutdown ───────────────────────────────────────────────────
     logger.info("application_stopping")
     scheduler.stop()
+    await command_listener.stop()
     health_task.cancel()
     await provider.close()  # type: ignore[attr-defined]
     logger.info("application_stopped")
