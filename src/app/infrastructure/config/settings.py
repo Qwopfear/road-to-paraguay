@@ -19,6 +19,12 @@ class AppEnvironment(str, Enum):
     TEST = "test"
 
 
+class ExecutionMode(str, Enum):
+    PAPER = "paper"
+    TESTNET = "testnet"
+    LIVE = "live"
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -73,6 +79,45 @@ class Settings(BaseSettings):
     # Allowlist of exchanges with a verified programmatic interface (API/contract)
     # for automated execution. Empty = allow all. Both legs must be tradeable.
     tradeable_exchanges: Annotated[list[str], NoDecode] = Field(default_factory=list)
+
+    # ─── Automated execution (docs/automated-execution-plan.md) ───────────────
+    # Kill switch — no orders are ever placed while false.
+    execution_enabled: bool = Field(default=False)
+    # paper | testnet | live. Going live is flipping this one value.
+    execution_mode: ExecutionMode = Field(default=ExecutionMode.PAPER)
+    execution_min_apy: Decimal = Field(default=Decimal("150"))
+    capital_per_position_usd: Decimal = Field(default=Decimal("200"), gt=0)
+    leverage: Decimal = Field(default=Decimal("2"), ge=1)
+    max_concurrent_positions: int = Field(default=3, ge=1)
+    max_total_notional_usd: Decimal = Field(default=Decimal("1000"), gt=0)
+    per_venue_max_notional_usd: Decimal = Field(default=Decimal("500"), gt=0)
+    max_slippage_bps: Decimal = Field(default=Decimal("10"), gt=0)
+    exit_min_funding_bps: Decimal = Field(default=Decimal("5"))
+    stop_loss_bps: Decimal = Field(default=Decimal("50"), gt=0)
+    position_monitor_interval_seconds: int = Field(default=120, ge=10)
+    position_db_path: str = Field(default="data/positions.db")
+
+    # ─── Venue credentials (testnet slot) ──────────────────────────────────────
+    binance_testnet_api_key: str = Field(default="")
+    binance_testnet_api_secret: str = Field(default="")
+    bybit_testnet_api_key: str = Field(default="")
+    bybit_testnet_api_secret: str = Field(default="")
+    okx_testnet_api_key: str = Field(default="")
+    okx_testnet_api_secret: str = Field(default="")
+    okx_testnet_api_password: str = Field(default="")
+    hyperliquid_testnet_wallet_address: str = Field(default="")
+    hyperliquid_testnet_private_key: str = Field(default="")
+
+    # ─── Venue credentials (live slot) ─────────────────────────────────────────
+    binance_api_key: str = Field(default="")
+    binance_api_secret: str = Field(default="")
+    bybit_api_key: str = Field(default="")
+    bybit_api_secret: str = Field(default="")
+    okx_api_key: str = Field(default="")
+    okx_api_secret: str = Field(default="")
+    okx_api_password: str = Field(default="")
+    hyperliquid_wallet_address: str = Field(default="")
+    hyperliquid_private_key: str = Field(default="")
 
     # ─── Observability ─────────────────────────────────────────────────────────
     log_level: str = Field(default="INFO")

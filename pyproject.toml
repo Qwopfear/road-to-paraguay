@@ -17,6 +17,8 @@ fastapi = "^0.111"
 uvicorn = { extras = ["standard"], version = "^0.30" }
 tenacity = "^8.3"
 python-telegram-bot = "^21.3"
+ccxt = "^4.5.57"
+eth-account = "^0.13.7"
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^8.2"

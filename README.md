@@ -334,6 +334,40 @@ JSON logs are emitted to stdout in production:
 
 ---
 
+## Automated Execution (delta-neutral funding capture)
+
+Beyond alerting, the bot can **automatically open and manage delta-neutral
+positions**: long the cheap-funding venue, short the expensive one, equal
+notional, hold to collect funding, auto-close on funding compression/flip or
+stop-loss. Full design: [docs/automated-execution-plan.md](docs/automated-execution-plan.md).
+
+```env
+EXECUTION_ENABLED=true          # kill switch, default false
+EXECUTION_MODE=paper            # paper | testnet | live — going live is this one flip
+TRADEABLE_EXCHANGES=binance,bybit,okx,hyperliquid
+```
+
+- **paper** — simulated fills over real public market data; no credentials needed.
+- **testnet** — real orders on each venue's sandbox using the `*_TESTNET_*` env slot.
+- **live** — production orders using the live credential slot (trade-only keys,
+  withdrawals disabled, IP-whitelisted).
+
+Safety model: position intent is persisted to SQLite **before** any order is
+sent; a failed second leg triggers an automatic market-close of the first
+(`ROLLED_BACK`); startup reconciliation repairs state against real venue
+positions after a crash; risk caps (`MAX_CONCURRENT_POSITIONS`,
+`MAX_TOTAL_NOTIONAL_USD`, `PER_VENUE_MAX_NOTIONAL_USD`) bound exposure.
+
+Telegram commands when execution is enabled:
+
+| Command | Effect |
+|---|---|
+| `/positions` | List active positions |
+| `/close <id-prefix>` | Market-close one position |
+| `/pnl` | Realized PnL summary |
+| `/halt` | Stop new entries immediately (exits keep running) |
+| `/resume` | Re-enable entries |
+
 ## Future Improvements
 
 - **Postgres / Redis repository** — persistence across restarts

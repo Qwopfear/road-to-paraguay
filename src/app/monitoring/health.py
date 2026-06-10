@@ -5,12 +5,12 @@ from typing import Any
 
 import structlog
 import uvicorn
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse
-
 from app.application.interfaces.funding_provider import FundingProvider
 from app.application.interfaces.notifier import Notifier
+from app.domain.repositories.position_repository import PositionRepository
 from app.scheduler.funding_scheduler import FundingScheduler
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
 logger = structlog.get_logger(__name__)
 
@@ -21,19 +21,21 @@ def create_health_app(
     scheduler: FundingScheduler,
     provider: FundingProvider,
     notifiers: list[Notifier],
+    position_repository: PositionRepository | None = None,
 ) -> FastAPI:
     app = FastAPI(title="Funding Monitor Health", docs_url=None, redoc_url=None)
 
     @app.get("/health")
     async def health() -> JSONResponse:
         uptime_seconds = int(time.time() - _START_TIME)
-        return JSONResponse(
-            {
-                "status": "ok",
-                "uptime_seconds": uptime_seconds,
-                "scheduler_running": scheduler.is_running,
-            }
-        )
+        payload: dict[str, Any] = {
+            "status": "ok",
+            "uptime_seconds": uptime_seconds,
+            "scheduler_running": scheduler.is_running,
+        }
+        if position_repository is not None:
+            payload["open_positions"] = len(await position_repository.get_active())
+        return JSONResponse(payload)
 
     @app.get("/ready")
     async def readiness() -> JSONResponse:

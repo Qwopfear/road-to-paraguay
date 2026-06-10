@@ -5,6 +5,7 @@ from datetime import datetime
 
 from app.domain.entities.alert import Alert, AlertSeverity, AlertType
 from app.domain.entities.funding_opportunity import FundingOpportunity
+from app.domain.entities.position import NeutralPosition
 from app.domain.entities.scored_opportunity import ScoredOpportunity
 
 _EXCHANGE_URL_TEMPLATES: dict[str, str] = {
@@ -151,3 +152,115 @@ def format_reliable_digest(scored: list[ScoredOpportunity]) -> str:
         )
 
     return "\n".join(lines)
+
+
+# ─── Automated execution messages ─────────────────────────────────────────────
+
+
+def _fmt_usd(value: object) -> str:
+    return f"${float(value):,.2f}"  # type: ignore[arg-type]
+
+
+def format_position_opened(position: NeutralPosition) -> str:
+    long_fill = position.long_fill
+    short_fill = position.short_fill
+    lines = [
+        f"🟢 <b>Opened</b> {html.escape(position.symbol)} (delta-neutral)",
+        f"id <code>{position.position_id[:8]}</code> "
+        f"· notional {_fmt_usd(position.notional_usd)}/leg",
+    ]
+    if long_fill is not None:
+        lines.append(
+            f"long {html.escape(position.long_venue)} · {long_fill.amount} @ {long_fill.price}"
+        )
+    if short_fill is not None:
+        lines.append(
+            f"short {html.escape(position.short_venue)} · {short_fill.amount} @ {short_fill.price}"
+        )
+    lines.append(f"entry APY {float(position.entry_apy):.1f}%")
+    return "\n".join(lines)
+
+
+def format_position_failed(position: NeutralPosition) -> str:
+    return (
+        f"⚪️ <b>Entry failed</b> {html.escape(position.symbol)} "
+        f"(<code>{position.position_id[:8]}</code>)\n"
+        f"reason: {html.escape(position.close_reason or 'unknown')}\n"
+        "No exposure: no leg was filled."
+    )
+
+
+def format_position_rolled_back(position: NeutralPosition) -> str:
+    pnl = position.realized_pnl_usd
+    pnl_text = _fmt_usd(pnl) if pnl is not None else "n/a"
+    return (
+        f"🟠 <b>Rolled back</b> {html.escape(position.symbol)} "
+        f"(<code>{position.position_id[:8]}</code>)\n"
+        f"reason: {html.escape(position.close_reason or 'unknown')}\n"
+        f"First leg was emergency-closed. Cost: {pnl_text}"
+    )
+
+
+def format_rollback_failure(position: NeutralPosition, error: str) -> str:
+    return (
+        f"🔴🔴 <b>ROLLBACK FAILED — NAKED EXPOSURE</b> 🔴🔴\n"
+        f"{html.escape(position.symbol)} (<code>{position.position_id[:8]}</code>)\n"
+        f"Filled leg could not be closed: {html.escape(error)}\n"
+        f"<b>Close manually on {html.escape(position.long_venue)}/"
+        f"{html.escape(position.short_venue)} NOW.</b>"
+    )
+
+
+def format_position_closed(position: NeutralPosition) -> str:
+    pnl = position.realized_pnl_usd or 0
+    emoji = "🟢" if float(pnl) >= 0 else "🔴"
+    return (
+        f"{emoji} <b>Closed</b> {html.escape(position.symbol)} "
+        f"(<code>{position.position_id[:8]}</code>)\n"
+        f"reason: {html.escape(position.close_reason or 'unknown')}\n"
+        f"realized PnL {_fmt_usd(pnl)}"
+    )
+
+
+def format_reconcile_mismatch(position: NeutralPosition, detail: str) -> str:
+    return (
+        f"⚠️ <b>Reconciliation</b> {html.escape(position.symbol)} "
+        f"(<code>{position.position_id[:8]}</code>)\n"
+        f"{html.escape(detail)}"
+    )
+
+
+def format_positions_summary(positions: list[NeutralPosition]) -> str:
+    if not positions:
+        return "📒 No active positions."
+    lines = [f"📒 <b>Active positions</b> ({len(positions)})"]
+    for p in positions:
+        lines.append(
+            f"<code>{p.position_id[:8]}</code> {html.escape(p.symbol)} "
+            f"long {html.escape(p.long_venue)} / short {html.escape(p.short_venue)} "
+            f"· {_fmt_usd(p.notional_usd)}/leg · {p.status.value}"
+        )
+    return "\n".join(lines)
+
+
+def format_pnl_summary(closed: list[NeutralPosition]) -> str:
+    realized = [p for p in closed if p.realized_pnl_usd is not None]
+    if not realized:
+        return "💰 No realized PnL yet."
+    total = sum(float(p.realized_pnl_usd or 0) for p in realized)
+    wins = sum(1 for p in realized if float(p.realized_pnl_usd or 0) >= 0)
+    lines = [
+        f"💰 <b>Realized PnL</b>: ${total:,.2f} over {len(realized)} closed positions "
+        f"({wins} wins / {len(realized) - wins} losses)",
+    ]
+    for p in realized[-10:]:
+        lines.append(
+            f"<code>{p.position_id[:8]}</code> {html.escape(p.symbol)} "
+            f"{_fmt_usd(p.realized_pnl_usd)} · {html.escape(p.close_reason or '')}"
+        )
+    return "\n".join(lines)
+
+
+def format_execution_status(halted: bool, active_count: int) -> str:
+    state = "⛔️ HALTED — no new entries" if halted else "▶️ running"
+    return f"🤖 Execution {state} · {active_count} active position(s)"
